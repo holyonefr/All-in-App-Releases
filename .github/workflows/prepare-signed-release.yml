@@ -42,12 +42,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference='Stop'
-          $release=gh api repos/holyonefr/All-in-App-Releases/releases/tags/v2.7.0|ConvertFrom-Json
-          if($LASTEXITCODE -ne 0 -or -not $release.draft){throw 'This workflow may upload only to an existing draft; it cannot publish or alter an official release'}
-          $assets=@(Get-ChildItem candidate-assets -File|ForEach-Object FullName)
-          & gh release upload v2.7.0 @assets --clobber --repo holyonefr/All-in-App-Releases
-          if($LASTEXITCODE -ne 0){throw 'Draft asset upload failed'}
-          $release=gh api repos/holyonefr/All-in-App-Releases/releases/tags/v2.7.0|ConvertFrom-Json
+          $matches=@((gh api repos/holyonefr/All-in-App-Releases/releases|ConvertFrom-Json)|Where-Object tag_name -CEQ 'v2.7.0')
+          if($LASTEXITCODE -ne 0 -or $matches.Count -ne 1 -or -not $matches[0].draft){throw 'Exactly one existing draft required; this workflow cannot publish'}
+          $release=$matches[0]
+          [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+          foreach($file in @(Get-ChildItem candidate-assets -File)){
+            foreach($old in @($release.assets|Where-Object name -CEQ $file.Name)){
+              gh api --method DELETE ('repos/holyonefr/All-in-App-Releases/releases/assets/'+$old.id)
+              if($LASTEXITCODE -ne 0){throw 'Could not replace the matching draft asset'}
+            }
+            $url='https://uploads.github.com/repos/holyonefr/All-in-App-Releases/releases/'+$release.id+'/assets?name='+[uri]::EscapeDataString($file.Name)
+            Invoke-RestMethod -Method Post -Uri $url -Headers @{Authorization=('Bearer '+$env:GH_TOKEN);Accept='application/vnd.github+json'} -ContentType 'application/octet-stream' -InFile $file.FullName|Out-Null
+          }
+          $release=gh api ('repos/holyonefr/All-in-App-Releases/releases/'+$release.id)|ConvertFrom-Json
           if(-not $release.draft -or $release.assets.Count -ne 8){throw 'Draft inventory mismatch'}
           foreach($file in @(Get-ChildItem candidate-assets -File)){
             $asset=@($release.assets|Where-Object name -CEQ $file.Name)
