@@ -1,0 +1,43 @@
+name: Verify official public update downloads
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-public:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Fetch all four anonymous update routes and verify signatures and executables
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+          $repos=@{LDLC='holyonefr/LDLC-Preparation';NUMERIKS='holyonefr/Numerik-s-Preparation-PC';ADDON='holyonefr/LDLC-Preparation-Addon';BETA='holyonefr/LDLC-Preparation-PC-test-app'}
+          $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
+          $rsa.PersistKeyInCsp=$false
+          try{
+            $rsa.FromXmlString('<RSAKeyValue><Modulus>mBYUdv4qLkr4soPogOIp6B1EAl4rLeYOUxIWMs3To0Az4Z5m+jr4KKt5cwGo94zdnSwcNYaWKlP70Zco68ObAbSnE8m79mAm3wlPyxOEimk3avRKfugvYAzF7TFjHVYdlbTExqLzwO2x3qs0EXCEaRsntj/Vh6SP0lyW9Ff34M+53Fv9PX+YDnuJSC5h9afyu3J7HtLmQKSOp63U0KGJRlQHWmn0byuP18vrTSKA8dm3jhDeYFXWX+Hg5MkQRCjNnXyKSKKOUzb3nfPpzRbYBrtb+xPrRBGMigbmIJmm1qraiB1qanzWuXhwTqC8OjVoHyIrfh8XI/Ib1DMu1EUEazM2uwg3hkoM0JhqT33CTzcpmb284AZ05KSMcTcoqsHBRnCgpx7VGutyOIKYGo2oAVKScVYStMsCuqZF5Fv7so+liLnJSRwO+vTs2MjM7/hvu40GmpA9ksqFAqpgkhsb4PnO0NPc//aV1hGzjCwIZNIRnL/+wQgFj79LfZdGA6tz</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>')
+            foreach($edition in @('LDLC','NUMERIKS','ADDON','BETA')){
+              $url='https://github.com/holyonefr/All-in-App-Releases/releases/latest/download/update-'+$edition+'.json'
+              $client=New-Object Net.WebClient
+              $client.Headers['User-Agent']='All-in-App-Updater/1'
+              try{
+                $envelope=$client.DownloadString($url).TrimStart([char]0xfeff)|ConvertFrom-Json
+                $bytes=[Convert]::FromBase64String($envelope.Payload)
+                if(-not $rsa.VerifyData($bytes,'SHA256',[Convert]::FromBase64String($envelope.Signature))){throw 'Invalid official signature'}
+                $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
+                $uri=[uri]$m.Url
+                if($m.SchemaVersion -ne 1 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $uri.Scheme -cne 'https' -or $uri.Host -cne 'github.com' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or -not $uri.AbsolutePath.StartsWith('/holyonefr/All-in-App-Releases/releases/download/')){throw 'Wrong edition, source, expiry or URL'}
+                $path=Join-Path $env:RUNNER_TEMP ('AllInApp-'+$edition+'.exe')
+                $client.DownloadFile($m.Url,$path)
+                $file=Get-Item -LiteralPath $path
+                if($file.Length -ne [long]$m.Size -or (Get-FileHash -LiteralPath $path).Hash -ine $m.Sha256 -or [version]$file.VersionInfo.FileVersion -ne [version]$m.Version){throw 'Public download bytes or version mismatch'}
+                $probe=Start-Process -FilePath $path -ArgumentList '-SelfTest' -PassThru
+                if(-not $probe.WaitForExit(60000)){$probe.Kill();throw 'Public EXE SelfTest timed out'}
+                if($probe.ExitCode -ne 0){throw 'Public EXE SelfTest failed'}
+                $notice=@{Edition=$edition;Version=$m.Version;Sha256=$m.Sha256;AnonymousLatestRouteVerified=$true;SignatureVerified=$true;SelfTestPassed=$true;PreparationExecuted=$false}|ConvertTo-Json -Compress
+                Write-Host ('::notice title=Public official update verified::'+$notice)
+              }finally{$client.Dispose()}
+            }
+          }finally{$rsa.Dispose()}
