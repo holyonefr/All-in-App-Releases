@@ -21,6 +21,7 @@ jobs:
             foreach($edition in @('LDLC','NUMERIKS','ADDON','BETA')){
               $url='https://github.com/holyonefr/All-in-App-Releases/releases/latest/download/update-'+$edition+'.json'
               $client=New-Object Net.WebClient
+              $client.Encoding=[Text.Encoding]::UTF8
               $client.Headers['User-Agent']='All-in-App-Updater/1'
               try{
                 $envelope=$client.DownloadString($url).TrimStart([char]0xfeff)|ConvertFrom-Json
