@@ -31,16 +31,19 @@ jobs:
             $rsa.FromXmlString((Get-Content -LiteralPath 'release-signing-public.xml' -Raw -Encoding UTF8).Trim())
             $expected=@()
             foreach($edition in @('LDLC','NUMERIKS','ADDON','BETA')){
-              $version=$tag.Substring(1)
-              $exe='AllInApp-'+$edition+'-'+$version+'.exe';$manifest='update-'+$edition+'.json'
-              $expected+=@($exe,$manifest)
+              $manifest='update-'+$edition+'.json'
               $envelope=Get-Content -LiteralPath ('candidate-assets/'+$manifest) -Raw -Encoding UTF8|ConvertFrom-Json
               $bytes=[Convert]::FromBase64String($envelope.Payload)
               if(-not $rsa.VerifyData($bytes,'SHA256',[Convert]::FromBase64String($envelope.Signature))){throw 'Invalid official signature'}
               $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
+              if($m.Version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+\.0$'){throw "Invalid executable version for $edition"}
+              $version=([version]$m.Version).ToString(3)
+              if([version]$version -gt [version]$tag.Substring(1)){throw "Executable newer than release $tag for $edition"}
+              $exe='AllInApp-'+$edition+'-'+$version+'.exe'
+              $expected+=@($exe,$manifest)
               $file=Get-Item -LiteralPath ('candidate-assets/'+$exe)
               $expectedUrl='https://github.com/holyonefr/All-in-App-Releases/releases/download/'+$tag+'/'+$exe
-              if($m.SchemaVersion -ne 1 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or $m.Version -ne ($version+'.0') -or $m.Url -cne $expectedUrl -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or [long]$m.Size -ne $file.Length -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $m.Sha256){throw 'Signed candidate does not match the edition, bytes, version, URL or expiry'}
+              if($m.SchemaVersion -ne 1 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or $m.Url -cne $expectedUrl -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or [long]$m.Size -ne $file.Length -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $m.Sha256){throw 'Signed candidate does not match the edition, bytes, URL or expiry'}
               if([version]$file.VersionInfo.FileVersion -ne [version]$m.Version){throw 'Internal file version mismatch'}
             }
             $actual=@(Get-ChildItem candidate-assets -File|ForEach-Object Name)
@@ -73,4 +76,4 @@ jobs:
             $asset=@($release.assets|Where-Object name -CEQ $file.Name)
             if($asset.Count -ne 1 -or $asset[0].size -ne $file.Length -or $asset[0].digest -ine ('sha256:'+(Get-FileHash -LiteralPath $file.FullName).Hash)){throw 'Uploaded asset digest mismatch'}
           }
-          Write-Host 'Eight official-key signatures and uploaded digests verified. Release remains a draft; no automatic publication.'
+          Write-Host 'Four official signatures and eight uploaded digests verified. Release remains a draft.'
