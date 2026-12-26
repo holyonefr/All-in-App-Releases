@@ -1,6 +1,11 @@
 name: Prepare signed release assets
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft tag
+        required: true
+        default: v2.7.1
 permissions:
   contents: write
 jobs:
@@ -13,24 +18,29 @@ jobs:
           persist-credentials: false
       - name: Verify the eight signed candidate assets
         shell: powershell
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference='Stop'
+          $tag=$env:RELEASE_TAG
+          if($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Expected a tag such as v2.7.1'}
           $repos=@{LDLC='holyonefr/LDLC-Preparation';NUMERIKS='holyonefr/Numerik-s-Preparation-PC';ADDON='holyonefr/LDLC-Preparation-Addon';BETA='holyonefr/LDLC-Preparation-PC-test-app'}
           $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
           $rsa.PersistKeyInCsp=$false
           try{
-            $rsa.FromXmlString('<RSAKeyValue><Modulus>mBYUdv4qLkr4soPogOIp6B1EAl4rLeYOUxIWMs3To0Az4Z5m+jr4KKt5cwGo94zdnSwcNYaWKlP70Zco68ObAbSnE8m79mAm3wlPyxOEimk3avRKfugvYAzF7TFjHVYdlbTExqLzwO2x3qs0EXCEaRsntj/Vh6SP0lyW9Ff34M+53Fv9PX+YDnuJSC5h9afyu3J7HtLmQKSOp63U0KGJRlQHWmn0byuP18vrTSKA8dm3jhDeYFXWX+Hg5MkQRCjNnXyKSKKOUzb3nfPpzRbYBrtb+xPrRBGMigbmIJmm1qraiB1qanzWuXhwTqC8OjVoHyIrfh8XI/Ib1DMu1EUEazM2uwg3hkoM0JhqT33CTzcpmb284AZ05KSMcTcoqsHBRnCgpx7VGutyOIKYGo2oAVKScVYStMsCuqZF5Fv7so+liLnJSRwO+vTs2MjM7/hvu40GmpA9ksqFAqpgkhsb4PnO0NPc//aV1hGzjCwIZNIRnL/+wQgFj79LfZdGA6tz</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>')
+            $rsa.FromXmlString((Get-Content -LiteralPath 'release-signing-public.xml' -Raw -Encoding UTF8).Trim())
             $expected=@()
             foreach($edition in @('LDLC','NUMERIKS','ADDON','BETA')){
-              $exe='AllInApp-'+$edition+'-2.7.0.exe';$manifest='update-'+$edition+'.json'
+              $version=$tag.Substring(1)
+              $exe='AllInApp-'+$edition+'-'+$version+'.exe';$manifest='update-'+$edition+'.json'
               $expected+=@($exe,$manifest)
               $envelope=Get-Content -LiteralPath ('candidate-assets/'+$manifest) -Raw -Encoding UTF8|ConvertFrom-Json
               $bytes=[Convert]::FromBase64String($envelope.Payload)
               if(-not $rsa.VerifyData($bytes,'SHA256',[Convert]::FromBase64String($envelope.Signature))){throw 'Invalid official signature'}
               $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
               $file=Get-Item -LiteralPath ('candidate-assets/'+$exe)
-              $expectedUrl='https://github.com/holyonefr/All-in-App-Releases/releases/download/v2.7.0/'+$exe
-              if($m.SchemaVersion -ne 1 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or $m.Version -ne '2.7.0.0' -or $m.Url -cne $expectedUrl -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or [long]$m.Size -ne $file.Length -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $m.Sha256){throw 'Signed candidate does not match the edition, bytes, version, URL or expiry'}
+              $expectedUrl='https://github.com/holyonefr/All-in-App-Releases/releases/download/'+$tag+'/'+$exe
+              if($m.SchemaVersion -ne 1 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or $m.Version -ne ($version+'.0') -or $m.Url -cne $expectedUrl -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or [long]$m.Size -ne $file.Length -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $m.Sha256){throw 'Signed candidate does not match the edition, bytes, version, URL or expiry'}
               if([version]$file.VersionInfo.FileVersion -ne [version]$m.Version){throw 'Internal file version mismatch'}
             }
             $actual=@(Get-ChildItem candidate-assets -File|ForEach-Object Name)
@@ -40,9 +50,12 @@ jobs:
         shell: powershell
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference='Stop'
-          $matches=@((gh api repos/holyonefr/All-in-App-Releases/releases|ConvertFrom-Json)|Where-Object tag_name -CEQ 'v2.7.0')
+          $tag=$env:RELEASE_TAG
+          if($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Expected a tag such as v2.7.1'}
+          $matches=@((gh api repos/holyonefr/All-in-App-Releases/releases|ConvertFrom-Json)|Where-Object tag_name -CEQ $tag)
           if($LASTEXITCODE -ne 0 -or $matches.Count -ne 1 -or -not $matches[0].draft){throw 'Exactly one existing draft required; this workflow cannot publish'}
           $release=$matches[0]
           [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
