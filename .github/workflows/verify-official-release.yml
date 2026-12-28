@@ -32,7 +32,7 @@ jobs:
                 if(-not $rsa.VerifyData($bytes,'SHA256',[Convert]::FromBase64String($envelope.Signature))){throw 'Invalid official signature'}
                 $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
                 $uri=[uri]$m.Url
-                if($m.SchemaVersion -ne 1 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $uri.Scheme -cne 'https' -or $uri.Host -cne 'github.com' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or -not $uri.AbsolutePath.StartsWith('/holyonefr/All-in-App-Releases/releases/download/')){throw 'Wrong edition, source, expiry or URL'}
+                if($m.SchemaVersion -ne 1 -or $m.ReleaseSeries -ne 2 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $uri.Scheme -cne 'https' -or $uri.Host -cne 'github.com' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or -not $uri.AbsolutePath.StartsWith('/holyonefr/All-in-App-Releases/releases/download/')){throw 'Wrong edition, source, expiry or URL'}
                 $path=Join-Path $env:RUNNER_TEMP ('AllInApp-'+$edition+'.exe')
                 $client.DownloadFile($m.Url,$path)
                 $file=Get-Item -LiteralPath $path
