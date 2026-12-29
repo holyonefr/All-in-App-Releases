@@ -64,8 +64,27 @@ jobs:
                     if($item.ProcessId -ne $proc.Id -or $item.IsOffscreen -or !$item.IsEnabled){continue}
                     if($item.AutomationId -ne $id -and $item.Name -notmatch $label){continue}
                     if($item.ControlType -ne [Windows.Automation.ControlType]::Button){continue}
-                    $action=$el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
-                    $action.Invoke()
+                    $box=$item.BoundingRectangle
+                    if($box.IsEmpty -or $box.Width -lt 6 -or $box.Height -lt 6){continue}
+                    $point=[Drawing.Point]::new([int]($box.Left+$box.Width/2),[int]($box.Top+$box.Height/2))
+                    $hwnd=[IntPtr]$win.Current.NativeWindowHandle
+                    if([AssocTest]::Owner($hwnd) -ne $proc.Id){continue}
+                    if([AssocTest]::Owner([AssocTest]::GetForegroundWindow()) -ne $proc.Id){
+                      [void][AssocTest]::SetForegroundWindow($hwnd)
+                      Start-Sleep -Milliseconds 500
+                      if([AssocTest]::Owner([AssocTest]::GetForegroundWindow()) -ne $proc.Id){
+                        [void](New-Object -ComObject WScript.Shell).AppActivate([int]$proc.Id)
+                        Start-Sleep -Milliseconds 400
+                      }
+                    }
+                    if([AssocTest]::Owner([AssocTest]::WindowFromPoint($point)) -ne $proc.Id){continue}
+                    [Windows.Forms.Cursor]::Position=$point
+                    Start-Sleep -Milliseconds 200
+                    $hit=[Windows.Automation.AutomationElement]::FromPoint([Windows.Point]::new($point.X,$point.Y)).Current
+                    if($hit.ProcessId -ne $proc.Id -or $hit.Name -ne $item.Name -or !$hit.IsEnabled -or [AssocTest]::Owner([AssocTest]::GetForegroundWindow()) -ne $proc.Id){continue}
+                    [AssocTest]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+                    Start-Sleep -Milliseconds 65
+                    [AssocTest]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
                     return $true
                   }
                 }catch{}
@@ -102,9 +121,17 @@ jobs:
             $exe=Join-Path $base $config.File
             if((Get-FileHash $exe).Hash -ine $config.Hash -or [version](Get-Item $exe).VersionInfo.FileVersion -ne [version]'1.0.4.0'){throw 'Release mismatch'}
             Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-            Add-Type -TypeDefinition @'
+            Add-Type -AssemblyName System.Drawing,System.Windows.Forms,WindowsBase
+            Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+          using System;
           using System.Runtime.InteropServices;
           public static class AssocTest{
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
+            [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint d, UIntPtr extra);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr w, out uint id);
+            public static uint Owner(IntPtr w){uint id; GetWindowThreadProcessId(w,out id);return id;}
             [DllImport("Shlwapi.dll", CharSet=CharSet.Unicode)]
             public static extern int AssocQueryString(uint flags, uint str, string assoc, string extra, System.Text.StringBuilder value, ref uint n);
           }
@@ -143,6 +170,11 @@ jobs:
             if([IO.File]::ReadAllText("$base\approved") -cne $config.Id -or (Get-FileHash $exe).Hash -ine $config.Hash){throw 'Invalid confirmation'}
             Save 'launch'
             $clock=[Diagnostics.Stopwatch]::StartNew()
+            $top=[AssocTest]::Owner([AssocTest]::GetForegroundWindow())
+            if($top){
+              $overlay=Get-Process -Id $top -ErrorAction SilentlyContinue
+              if($overlay.ProcessName -in 'StartMenuExperienceHost','SearchHost' -and $overlay.Path -like "$env:SystemRoot\SystemApps\*"){[Windows.Forms.SendKeys]::SendWait('{ESC}');Start-Sleep 1}
+            }
             $proc=Start-Process -FilePath $exe -WorkingDirectory $base -PassThru
             [void]$proc.Handle
             if($config.Edition -eq 'NUMERIKS'){
@@ -250,7 +282,7 @@ jobs:
             Phase '1.0.4 verified. Checking Microsoft Windows 11 evaluation media'
             $uri=(Invoke-WebRequest -Method Head -Uri 'https://go.microsoft.com/fwlink/?LinkId=2382602&clcid=0x409&culture=en-us&country=us' -UseBasicParsing -TimeoutSec 45).BaseResponse.ResponseUri
             if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'software-static.download.prss.microsoft.com' -or $uri.Segments[-1] -cne '26300.9457.260913-1737.26h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_fr-fr.iso') {throw 'Unrecognised Microsoft evaluation image'}
-            & curl.exe -fsS --proto '=https' --retry 2 --max-time 1000 -o $iso $uri.AbsoluteUri
+            & curl.exe -fsS --proto '=https' --retry 2 --max-time 1500 -o $iso $uri.AbsoluteUri
             if($LASTEXITCODE -or (Get-Item $iso).Length -ne 8234248192) {throw 'Incomplete evaluation download'}
             Phase ("Media SHA256 "+(Get-FileHash $iso).Hash)
             $media=Mount-DiskImage -ImagePath $iso -PassThru
@@ -332,7 +364,7 @@ jobs:
             [IO.File]::WriteAllText("$mnt\Windows\Panther\unattend.xml",$answer)
             $setup=(New-Item "$mnt\Windows\Setup\Scripts" -ItemType Directory -Force).FullName
             Set-Content "$setup\SetupComplete.cmd" 'reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE /v DisablePrivacyExperience /t REG_DWORD /d 1 /f' -Encoding Ascii
-            Dismount-VHD $drive
+            Dismount-VHD -Path $drive
             $vhd=$null
             Dismount-DiskImage -ImagePath $iso
             $media=$null
@@ -371,7 +403,7 @@ jobs:
               }
               if($r.done){break}
             }while([datetime]::UtcNow -lt $limit)
-            if(!$r -or !$r.done){throw 'Guest timeout'}
+            if(!$r -or !$r.done){if($r){Write-Host ("::notice::Last observation "+$state)};throw 'Guest timeout'}
             if($state.Length -gt 7000 -or $state -match '[<>%]|::|https?://'){throw 'Invalid evidence'}
             Write-Host "::notice title=Result $($ed)::$state"
             if(!$armed -or !$r.passed){throw 'Guest verification failed, see measurements'}
