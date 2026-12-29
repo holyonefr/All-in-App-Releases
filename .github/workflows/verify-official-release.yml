@@ -1,6 +1,8 @@
 name: Verify official public update downloads
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "17 7 * * 1"
 permissions:
   contents: read
 jobs:
@@ -19,6 +21,7 @@ jobs:
           $repos=@{LDLC='holyonefr/LDLC-Preparation';NUMERIKS='holyonefr/Numerik-s-Preparation-PC';ADDON='holyonefr/LDLC-Preparation-Addon';BETA='holyonefr/LDLC-Preparation-PC-test-app'}
           $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
           $rsa.PersistKeyInCsp=$false
+          $renewals=@()
           try{
             $rsa.FromXmlString((Get-Content -LiteralPath 'release-signing-public.xml' -Raw -Encoding UTF8).Trim())
             foreach($edition in @('LDLC','NUMERIKS','ADDON','BETA')){
@@ -33,6 +36,10 @@ jobs:
                 $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
                 $uri=[uri]$m.Url
                 if($m.SchemaVersion -ne 1 -or $m.ReleaseSeries -ne 2 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $uri.Scheme -cne 'https' -or $uri.Host -cne 'github.com' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or -not $uri.AbsolutePath.StartsWith('/holyonefr/All-in-App-Releases/releases/download/')){throw 'Wrong edition, source, expiry or URL'}
+                $expiry=([DateTimeOffset]::Parse($m.ExpiresUtc)).UtcDateTime
+                if($expiry -le [datetime]::UtcNow.AddDays(30)){
+                  $renewals+=("$edition "+$expiry.ToString('yyyy-MM-dd'))
+                }
                 $path=Join-Path $env:RUNNER_TEMP ('AllInApp-'+$edition+'.exe')
                 $client.DownloadFile($m.Url,$path)
                 $file=Get-Item -LiteralPath $path
@@ -45,3 +52,7 @@ jobs:
               }finally{$client.Dispose()}
             }
           }finally{$rsa.Dispose()}
+          if($renewals.Count){
+            Write-Host ('::error title=Signed manifests expire in 30 days or less::Renew using the offline signing authority. '+($renewals -join ', '))
+            throw 'Signed update manifests require renewal.'
+          }
