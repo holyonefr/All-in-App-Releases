@@ -1,0 +1,156 @@
+name: LDLC 1.0.3 to 1.0.4 on Windows Server (preview)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify-upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 7
+    steps:
+      - name: Verify the updater and both previews without starting preparation
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+          $env:LDLC_TELEMETRY_DISABLED='1'
+          $base=Join-Path $env:RUNNER_TEMP 'LDLC VM'
+          $stage=Join-Path $base 'job'
+          $shots=Join-Path $env:RUNNER_TEMP 'evidence'
+          $env:LAB_TRACE=Join-Path $shots 'events.txt'
+          $env:LAB_PID=Join-Path $base 'opened.txt'
+          $old=Join-Path $base 'AllInApp-LDLC-1.0.3.exe'
+          $dest=Join-Path $base 'AllInApp-LDLC-1.0.4.exe'
+          $link=Join-Path $base 'LDLC.lnk'
+          $hostOS=(Get-CimInstance Win32_OperatingSystem).Caption
+          if($hostOS -notmatch 'Windows Server' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Only permitted on a hosted Windows Server lab VM'}
+          [void](New-Item $base,$stage,$shots -ItemType Directory)
+          $repo='https://github.com/holyonefr/All-in-App-Releases/releases'
+          $web=New-Object Net.WebClient
+          try { $web.DownloadFile("$repo/download/v1.0.3/AllInApp-LDLC-1.0.3.exe",$old) } finally { $web.Dispose() }
+          $oldHash=(Get-FileHash $old).Hash
+          if($oldHash -cne '64F6C98A7ECCE4FC50F2556F2D5779985C2323B312397CA3CA44FDEEAD8A3D91'){throw 'Wrong reference build'}
+          # Use only the updater from the pinned EXE. Both application processes must open in preview.
+          function Get-UpdateModule([string]$path){
+              $asm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($path))
+              $reader=New-Object IO.StreamReader($asm.GetManifestResourceStream('LDLCPreparationPC.ps1'))
+              try{$text=$reader.ReadToEnd()}finally{$reader.Dispose()}
+              $a=$text.IndexOf('# Shared updater. Identity and trust')
+              $b=$text.IndexOf('if ($SecurityIsolationSmokeTest)', $a)
+              if($a -lt 0 -or $b -le $a){throw 'Missing update resource'}
+              return [scriptblock]::Create($text.Substring($a,$b-$a))
+          }
+          . (Get-UpdateModule $old)
+          $id=$script:PreparationUpdateIdentity
+          $url="$repo/latest/download/update-LDLC.json"
+          $m=Read-PreparationSignedUpdate (Get-PreparationUpdateEnvelope $url) $id ([version]'1.0.3.0')
+          if($m.Version -ne '1.0.4.0' -or $m.Sha256 -ine '4348264b4bd1329150cd8d11ffbf7771da787c836d7b231514d09c1aae8141d4' -or $m.Url -cne "$repo/download/v1.0.4/AllInApp-LDLC-1.0.4.exe"){throw 'Expected signed release 1.0.4'}
+          $shell=New-Object -ComObject WScript.Shell
+          $shortcut=$shell.CreateShortcut($link)
+          $shortcut.TargetPath=$old
+          $shortcut.IconLocation=$old+',0'
+          $shortcut.Save()
+          # Drive the original WinForms buttons on their UI thread in the isolated test copy.
+          $uiCode=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($script:PreparationUpdateDialogSource))
+          $driver=@'
+          var trace=Environment.GetEnvironmentVariable("LAB_TRACE");
+          var drive=new System.Windows.Forms.Timer {Interval=100};
+          bool clicked=false,bar=false;
+          Action<string> capture=delegate(string name){
+              using(var picture=new Bitmap(ui.Width,ui.Height)){
+                  ui.DrawToBitmap(picture,new Rectangle(0,0,ui.Width,ui.Height));
+                  picture.Save(Path.Combine(Path.GetDirectoryName(trace),name+".png"),System.Drawing.Imaging.ImageFormat.Png);
+              }
+          };
+          drive.Tick+=delegate {
+              try {
+                  if(ui.failed) throw new Exception(ui.Status);
+                  if(!clicked && ui.update.Visible && ui.later.Visible){
+                      clicked=true; capture("offer");
+                      File.AppendAllText(trace,"offer "+ui.Status+"\r\n");
+                      if(Environment.GetEnvironmentVariable("LAB_MODE")=="later"){
+                          drive.Stop();File.AppendAllText(trace,"later\r\n");ui.later.PerformClick();return;
+                      }
+                      ui.update.PerformClick();return;
+                  }
+                  if(!bar && ui.Percent>5 && ui.Percent<100){
+                      bar=true;capture("progress");File.AppendAllText(trace,"progress\r\n");
+                  }
+                  if(ui.Percent>=100 && ui.Elapsed<5000)throw new Exception("Premature 100 percent");
+                  if(ui.launch.Visible && ui.launch.Enabled){
+                      if(File.Exists(Environment.GetEnvironmentVariable("LAB_PID")) || !bar || ui.Percent!=100 || ui.Elapsed<5000)throw new Exception("Unexpected launch or timing");
+                      drive.Stop();capture("complete");
+                      File.AppendAllText(trace,"launch "+ui.Status+" 100% at "+ui.Elapsed+"ms\r\n");
+                      ui.launch.PerformClick();
+                  }
+              } catch(Exception ex) {
+                  File.AppendAllText(trace,"FAIL "+ex.Message);
+                  Environment.Exit(19);
+              }
+          };
+          drive.Start();
+          Application.Run(ui);
+          '@
+          if(!$uiCode.Contains('Application.Run(ui);')){throw 'Missing form loop'}
+          $script:PreparationUpdateDialogSource=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($uiCode.Replace('Application.Run(ui);',$driver)))
+          $code=Get-PreparationUpdateHelper
+          $launch='Start-Process -FilePath $path -WorkingDirectory'
+          if(!$code.Contains($launch) -or !$code.Contains('[void]$app.Handle')){throw 'Preview guard unavailable'}
+          $code=$code.Replace($launch,'Start-Process -FilePath $path -ArgumentList "-Preview" -WorkingDirectory')
+          $code=$code.Replace('[void]$app.Handle','[void]$app.Handle; [IO.File]::WriteAllText($env:LAB_PID,[string]$app.Id)')
+          $code=$code.Replace('$errorText=$_.Exception.Message','$errorText=$_.Exception.Message; [IO.File]::AppendAllText($env:LAB_TRACE,$errorText)')
+          function Confirm-Preview($proc,$path){
+              for($i=0;$i -lt 160;$i++){
+                  $proc.Refresh()
+                  if($proc.HasExited){throw "Preview exited with $($proc.ExitCode)"}
+                  if($proc.MainWindowTitle -eq 'LDLC UI Preview' -and $proc.Path -ieq $path){return}
+                  Start-Sleep -Milliseconds 250
+              }
+              throw "Preview did not appear, window $($proc.MainWindowTitle)"
+          }
+          $prior=Start-Process -FilePath $old -ArgumentList '-Preview' -PassThru
+          Confirm-Preview $prior $old
+          Write-Host "::notice::LDLC 1.0.3 preview opened on $hostOS. Signed 1.0.4 offer verified."
+          $job=@{Edition='LDLC'; Repository=$id.Repository; Version=$m.Version; Current='1.0.3.0'; Url=$m.Url; Size=$m.Size; Migration=$false; Target=$old; Destination=$dest; Downloaded=(Join-Path $stage 'candidate.exe'); Hash=$m.Sha256; ExpectedOldHash=$oldHash; ParentId=$prior.Id; ParentStart=$prior.StartTime.ToUniversalTime().Ticks}
+          foreach($mode in 'later','update'){
+              $env:LAB_MODE=$mode
+              [void][IO.Directory]::CreateDirectory($stage)
+              $job|ConvertTo-Json|Set-Content (Join-Path $stage 'job.json') -Encoding UTF8
+              $helper=Join-Path $stage 'updater.ps1'
+              [IO.File]::WriteAllText($helper,$code,(New-Object Text.UTF8Encoding($true)))
+              $child=Start-Process powershell.exe -ArgumentList @('-NoProfile','-STA','-File',('"'+$helper+'"')) -PassThru
+              [void]$child.Handle
+              $deadline=[datetime]::UtcNow.AddSeconds(115)
+              $released=$false
+              while(!$child.WaitForExit(150)){
+                  if([datetime]::UtcNow -gt $deadline){throw "Helper timeout in $mode"}
+                  if(!$released -and (Test-Path (Join-Path $stage 'release-parent'))){
+                      if($mode -ne 'update' -or !$prior.CloseMainWindow()){throw 'Cannot release previous application'}
+                      $released=$true
+                  }
+              }
+              $trace=Get-Content $env:LAB_TRACE -Encoding UTF8 -Raw -ErrorAction SilentlyContinue
+              Write-Host "Dialog $trace"
+              if($child.ExitCode -ne 0 -or $trace -match 'FAIL' -or (Test-Path $stage)){throw "Helper error or incomplete cleanup in $mode, exit $($child.ExitCode)"}
+              if($mode -eq 'later'){
+                  if($trace -notmatch 'later' -or $prior.HasExited -or (Test-Path $dest) -or (Get-FileHash $old).Hash -ne $oldHash -or $shell.CreateShortcut($link).TargetPath -ine $old){throw 'Later did not preserve the old version'}
+                  Write-Host '::notice::Later preserved the original EXE, shortcut and process.'
+              }
+          }
+          if(!$released -or !$prior.HasExited -or (Test-Path $old) -or (Get-FileHash $dest).Hash -ine $m.Sha256 -or [version](Get-Item $dest).VersionInfo.FileVersion -ne [version]$m.Version){throw 'Invalid replacement'}
+          if($shell.CreateShortcut($link).TargetPath -ine $dest -or $shell.CreateShortcut($link).IconLocation.Split(',')[0] -ine $dest){throw 'Incorrect shortcut'}
+          if(@(Get-ChildItem $base -Force -Filter '*.backup*').Count -or $trace -notmatch '100% at '){throw 'Unexpected backup or incomplete installation'}
+          $opened=Get-Process -Id ([int](Get-Content $env:LAB_PID))
+          Confirm-Preview $opened $dest
+          . (Get-UpdateModule $dest)
+          if(Read-PreparationSignedUpdate (Get-PreparationUpdateEnvelope $url) $script:PreparationUpdateIdentity ([version]'1.0.4.0')){throw 'Repeated offer'}
+          if(!$opened.CloseMainWindow() -or !$opened.WaitForExit(12000)){throw 'Closing preview failed'}
+          Write-Host "::notice title=LDLC update verified::$hostOS, 1.0.3 to 1.0.4. Signed download, old process closed and EXE removed, version and hash, shortcut and icon, no backup, explicit launch in Preview, no repeat. $($trace.Split([char]10)[-2])"
+      - name: Save only the dialog screenshots
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: LDLC-104-dialog
+          path: ${{ runner.temp }}/evidence/*.png
+          retention-days: 7
+          if-no-files-found: warn
