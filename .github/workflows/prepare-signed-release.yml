@@ -5,7 +5,7 @@ on:
       tag:
         description: Existing draft tag
         required: true
-        default: v1.0.0
+        default: v1.0.5
 permissions:
   contents: write
 jobs:
@@ -23,7 +23,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $tag=$env:RELEASE_TAG
-          if($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Expected a tag such as v1.0.0'}
+          if($tag -cne 'v1.0.5'){throw 'Invalid staging tag'}
           $repos=@{LDLC='holyonefr/LDLC-Preparation';NUMERIKS='holyonefr/Numerik-s-Preparation-PC';ADDON='holyonefr/LDLC-Preparation-Addon';BETA='holyonefr/LDLC-Preparation-PC-test-app'}
           $rsa=New-Object Security.Cryptography.RSACryptoServiceProvider
           $rsa.PersistKeyInCsp=$false
@@ -45,6 +45,11 @@ jobs:
               $expectedUrl='https://github.com/holyonefr/All-in-App-Releases/releases/download/'+$tag+'/'+$exe
               if($m.SchemaVersion -ne 1 -or $m.ReleaseSeries -ne 2 -or $m.Edition -cne $edition -or $m.Repository -cne $repos[$edition] -or $m.Url -cne $expectedUrl -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or [long]$m.Size -ne $file.Length -or (Get-FileHash -LiteralPath $file.FullName).Hash -ine $m.Sha256){throw 'Signed candidate does not match the edition, bytes, URL or expiry'}
               if([version]$file.VersionInfo.FileVersion -ne [version]$m.Version){throw 'Internal file version mismatch'}
+              $probe=Start-Process -FilePath $file.FullName -ArgumentList '-SelfTest' -PassThru
+              if(-not $probe.WaitForExit(60000)){$probe.Kill();throw "Timeout $edition"}
+              if($probe.ExitCode -ne 0){throw "SelfTest failed $edition"}
+              Write-Host "::notice::SelfTest OK $edition $version"
+
             }
             $actual=@(Get-ChildItem candidate-assets -File|ForEach-Object Name)
             if($actual.Count -ne 8 -or @(Compare-Object $actual $expected).Count){throw 'Exactly four EXEs and four manifests required'}
@@ -57,7 +62,7 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $tag=$env:RELEASE_TAG
-          if($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Expected a tag such as v1.0.0'}
+          if($tag -cne 'v1.0.5'){throw 'Invalid staging tag'}
           $matches=@((gh api repos/holyonefr/All-in-App-Releases/releases|ConvertFrom-Json)|Where-Object tag_name -CEQ $tag)
           if($LASTEXITCODE -ne 0 -or $matches.Count -ne 1 -or -not $matches[0].draft){throw 'Exactly one existing draft required; this workflow cannot publish'}
           $release=$matches[0]
