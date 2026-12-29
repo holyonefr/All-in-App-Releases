@@ -1,45 +1,393 @@
 name: Public release compatibility on clean Windows clients
 on:
   workflow_dispatch:
+    inputs:
+      edition:
+        type: choice
+        description: Test release 1.0.4 in a fresh Windows 11 evaluation VM
+        options: [LDLC, NUMERIKS, BETA, ADDON, all]
 permissions:
   contents: read
 jobs:
-  check:
+  verify:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        edition: ${{ fromJSON(inputs.edition == 'all' && '["LDLC","NUMERIKS","BETA","ADDON"]' || format('["{0}"]', inputs.edition)) }}
     runs-on: windows-2022
-    timeout-minutes: 5
+    timeout-minutes: 115
+    env:
+      TEST_EDITION: ${{ matrix.edition }}
     steps:
-      - name: Confirm availability of a disposable, isolated Windows client
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Stage interactive guest-only checks
+        shell: bash
+        run: |
+          cat > "$(cygpath -u "$RUNNER_TEMP")/observe.ps1" <<'GUEST_SCRIPT'
+          $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          $base='C:\ClientCheck'
+          $config=Get-Content "$base\test.json" -Raw | ConvertFrom-Json
+          $os=Get-CimInstance Win32_OperatingSystem
+          if ($env:COMPUTERNAME -cne $config.Name -or $os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $env:USERNAME -ne 'Tester' -or (Get-CimInstance Win32_ComputerSystem).Model -ne 'Virtual Machine') {throw 'Expected isolated client'}
+          $r=[ordered]@{stage='init';done=$false;passed=$false;edition=$config.Edition;build=$os.BuildNumber}
+          function Save($phase){
+            $r.stage=$phase
+            [IO.File]::WriteAllText("$base\next.json",($r|ConvertTo-Json -Compress -Depth 6))
+            Move-Item "$base\next.json" "$base\status.json" -Force
+          }
+          function Programs {
+            $known=[ordered]@{Chrome='^Google Chrome$';SevenZip='^7-Zip ';VLC='^VLC media player';Office='^LibreOffice [\d.]';Reader='^Adobe Acrobat (Reader|DC|\()|^Adobe Reader';TeamViewer='^TeamViewer';TrackMan='^TrackMan Performance Studio'}
+            $info=@{}
+            $records=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue
+            foreach($label in $known.Keys){
+              $match=$records|Where-Object DisplayName -Match $known[$label]|Select-Object -First 1
+              if($match){$info[$label]=([string]$match.DisplayVersion -replace '[^0-9.]','')}
+            }
+            return $info
+          }
+          function Click-Control([string]$id,[string]$label,[int]$timeout){
+            $until=[datetime]::UtcNow.AddSeconds($timeout)
+            $condition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$proc.Id)
+            do{
+              Start-Sleep -Milliseconds 800
+              if($proc.HasExited){return $false}
+              $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$condition)
+              foreach($win in $windows){
+                try{
+                  $list=$win.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+                  foreach($el in $list){
+                    $item=$el.Current
+                    if($item.ProcessId -ne $proc.Id -or $item.IsOffscreen -or !$item.IsEnabled){continue}
+                    if($item.AutomationId -ne $id -and $item.Name -notmatch $label){continue}
+                    if($item.ControlType -ne [Windows.Automation.ControlType]::Button){continue}
+                    $action=$el.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+                    $action.Invoke()
+                    return $true
+                  }
+                }catch{}
+              }
+            }while([datetime]::UtcNow -lt $until)
+            return $false
+          }
+          function Inspect {
+            $r.after=Programs
+            $r.missing=@($expected|Where-Object {!$r.after.ContainsKey($_)})
+            $r.trackmanDownloaded=[bool](Get-ChildItem ([Environment]::GetFolderPath('DesktopDirectory')) -Filter 'TrackMan*.exe' -ErrorAction SilentlyContinue|Where-Object Length -gt 100000)
+            $r.defaults=@{}
+            foreach ($type in 'http','https','.htm','.html','.pdf'){
+              $val=New-Object Text.StringBuilder 1024
+              $size=1024
+              $flag=if($type.StartsWith('.')){0}else{4096}
+              $code=[AssocTest]::AssocQueryString($flag,2,$type,'open',$val,[ref]$size)
+              $v=[IO.Path]::GetFileName($val.ToString())
+              $r.defaults[$type]=if ($code -ne 0){'unset'}elseif($v -ieq 'chrome.exe'){'Chrome'}elseif($v -match '^(Acrobat|AcroRd32)\.exe$'){'Adobe'}elseif($v -ieq 'msedge.exe'){'Edge'}else{'other'}
+            }
+            $r.defaultIssues=@('http','https','.htm','.html'|Where-Object {$r.defaults[$_] -ne 'Chrome'})
+            if($config.Edition -ne 'ADDON' -and $r.defaults['.pdf'] -ne 'Adobe'){$r.defaultIssues+='.pdf'}
+            $r.progress=-1
+            $progress=Get-Content "$runtime\LDLC_PROGRESS.txt" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if($progress -match '^(\d{1,3})\|'){$r.progress=[int]$Matches[1]}
+            $r.defenderAlerts=$null
+            try{$r.defenderAlerts=@(Get-MpThreatDetection -ErrorAction Stop).Count}catch{}
+          }
+          try{
+            Save 'initializing'
+            if(!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Needs an administrative test user'}
+            $expected=if($config.Edition -eq 'ADDON'){@('Chrome','SevenZip','TeamViewer')}else{@('Chrome','SevenZip','VLC','Office','Reader')}
+            $runtime=if($config.Edition -eq 'ADDON'){"$env:TEMP\LDLCPreparationPC"}else{"$env:ProgramData\LDLCPreparationPC"}
+            $exe=Join-Path $base $config.File
+            if((Get-FileHash $exe).Hash -ine $config.Hash -or [version](Get-Item $exe).VersionInfo.FileVersion -ne [version]'1.0.4.0'){throw 'Release mismatch'}
+            Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+            Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class AssocTest{
+            [DllImport("Shlwapi.dll", CharSet=CharSet.Unicode)]
+            public static extern int AssocQueryString(uint flags, uint str, string assoc, string extra, System.Text.StringBuilder value, ref uint n);
+          }
+          '@
+            # No production writes. Preserve the real local final report for measurement.
+            $env:LDLC_TELEMETRY_URL='http://127.0.0.1:1/CHANGE_ME'
+            $env:LDLC_TELEMETRY_KEY='CHANGE_ME'
+            $env:LDLC_TELEMETRY_RUN_ID=$config.Id
+            foreach($key in 'LDLC_TELEMETRY_URL','LDLC_TELEMETRY_KEY','LDLC_TELEMETRY_RUN_ID'){
+              [Environment]::SetEnvironmentVariable($key,[Environment]::GetEnvironmentVariable($key),'Machine')
+            }
+            Add-Content "$env:windir\System32\drivers\etc\hosts" -Encoding ASCII -Value @('','127.0.0.1 script.google.com','127.0.0.1 script.googleusercontent.com','::1 script.google.com','::1 script.googleusercontent.com')
+            Clear-DnsClientCache
+            foreach($domain in 'script.google.com','script.googleusercontent.com'){
+              if(@([Net.Dns]::GetHostAddresses($domain)|Where-Object {![Net.IPAddress]::IsLoopback($_)}).Count){throw 'External reporting is not isolated'}
+            }
+            Save 'network'
+            Start-Sleep -Seconds 30
+            $nics=@(Get-NetAdapter|Where-Object Status -eq 'Up')
+            if($nics.Count -ne 1){throw 'Unexpected guest adapter count'}
+            $idx=$nics[0].ifIndex
+            Set-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -Dhcp Disabled
+            $null=New-NetIPAddress -IPAddress '192.168.249.2' -InterfaceIndex $idx -PrefixLength 24 -DefaultGateway '192.168.249.1'
+            Set-DnsClientServerAddress -InterfaceIndex $idx -ServerAddresses @($config.Resolvers)
+            Start-Sleep -Seconds 7
+            $r.before=Programs
+            if($r.before.Count -or (Test-Path $runtime)){throw 'Expected a fresh install'}
+            $r.connected=$false
+            for($try=0;$try -lt 5;$try++){
+              try { $null=Invoke-WebRequest -Method Head -Uri 'https://github.com/holyonefr/All-in-App-Releases/releases/latest' -UseBasicParsing -TimeoutSec 15;$r.connected=$true;break }catch{Start-Sleep 5}
+            }
+            if(!$r.connected){throw 'Cannot reach releases from guest'}
+            Save 'ready'
+            $until=[datetime]::UtcNow.AddMinutes(10)
+            while(!(Test-Path "$base\approved")){if([datetime]::UtcNow -gt $until){throw 'No matching host confirmation'};Start-Sleep 2}
+            if([IO.File]::ReadAllText("$base\approved") -cne $config.Id -or (Get-FileHash $exe).Hash -ine $config.Hash){throw 'Invalid confirmation'}
+            Save 'launch'
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            $proc=Start-Process -FilePath $exe -WorkingDirectory $base -PassThru
+            [void]$proc.Handle
+            if($config.Edition -eq 'NUMERIKS'){
+              Save 'store'
+              $r.store=Click-Control 'Store_bourgoin' '^(Numerik.s )?Bourgoin(-Jallieu)?$' 100
+              $r.continue=$r.store -and (Click-Control 'ContinueButton' '^Continuer' 20)
+              if(!$r.continue){throw 'Store selection failed'}
+            }
+            Save 'preparation'
+            $previous=-1
+            while($clock.Elapsed.TotalMinutes -lt 62){
+              $receipt=$null
+              if(Test-Path "$runtime\LDLC_FINALIZATION.json"){
+                try{$receipt=[IO.File]::ReadAllText("$runtime\LDLC_FINALIZATION.json")|ConvertFrom-Json}catch{}
+              }
+              if($receipt.IsFinal -and $receipt.PayloadSaved -and $receipt.RunId -eq $config.Id){
+                $worker=Get-Process -Id $receipt.WorkerProcessId -ErrorAction SilentlyContinue
+                if(!$worker -or $worker.StartTime.ToUniversalTime().Ticks -ne $receipt.WorkerStartTicks){break}
+              }
+              if($proc.HasExited){$r.exitCode=$proc.ExitCode;break}
+              $text=Get-Content "$runtime\LDLC_PROGRESS.txt" -ErrorAction SilentlyContinue | Select-Object -Last 1
+              if($text -match '^(\d{1,3})\|'){
+                $value=[int]$Matches[1]
+                if ($value -ne $previous){Save ('preparation-'+$value);$previous=$value}
+              }
+              Start-Sleep -Seconds 6
+            }
+            $r.seconds=[int]$clock.Elapsed.TotalSeconds
+            $r.finished=[bool]($receipt.IsFinal -and $receipt.PayloadSaved -and $receipt.RunId -eq $config.Id)
+            Save 'inspection'
+            Inspect
+            $r.reportFound=$false
+            foreach($file in Get-ChildItem "$runtime\telemetry-outbox" -Filter '*.json' -ErrorAction SilentlyContinue){
+              $data=[IO.File]::ReadAllText($file.FullName)|ConvertFrom-Json
+              $run=$data.Run
+              if(!$run.IsFinal -or $run.RunId -ne $config.Id){continue}
+              $r.reportFound=$true
+              $r.confirmed=[bool]$run.CompletionConfirmed
+              $r.errors=[int]$run.ErrorCount
+              $r.warnings=[int]$run.WarningCount
+              $r.runStatus=if($run.Status -in 'success','warning','failed','timeout','stopped'){$run.Status}else{'unknown'}
+              $r.categories=@()
+              $events=[string]$run.WarningDetails+' '+($data.Events.Message -join ' ')
+              foreach($item in 'Chrome','Google','Adobe','LibreOffice','VLC','7-Zip','TeamViewer','TrackMan','NVIDIA','AMD','GPU','Intel','Windows Update','Bluetooth','Wi-Fi','Chocolatey','Defender','Microsoft Store','Widgets','PDF','HTTP','HTML','pilote','redemarrage','BIOS','Reseau','imprimante','antivirus'){
+                if($events -match [regex]::Escape($item)){$r.categories+=$item}
+              }
+            }
+            if($r.finished -and !$proc.HasExited){
+              Save 'quit'
+              $r.quit=Click-Control 'QuitButton' '^Quitter$' 25
+              if($r.quit -and $proc.WaitForExit(30000)){$r.exitCode=$proc.ExitCode}
+            }
+            $r.passed=[bool]($r.finished -and $r.confirmed -and $r.reportFound -and $r.errors -eq 0 -and $r.warnings -eq 0 -and $r.runStatus -eq 'success' -and !$r.missing.Count -and !$r.defaultIssues.Count -and $r.quit -and $r.exitCode -eq 0 -and $r.defenderAlerts -eq 0)
+            if($config.Edition -eq 'ADDON' -and (!$r.trackmanDownloaded -or $r.after.ContainsKey('TrackMan'))){$r.passed=$false}
+            $r.done=$true
+            Save 'measured'
+          }catch{
+            $r.at=$_.InvocationInfo.ScriptLineNumber
+            $r.exception=$_.Exception.GetType().Name
+            $r.hresult=[int]$_.Exception.HResult
+            $r.done=$true
+            $r.interrupted=$r.stage
+            if($runtime){try{Inspect}catch{}}
+            Save 'interrupted'
+          }
+          GUEST_SCRIPT
+      - name: Test the signed public release inside a fresh Windows 11 guest
         shell: powershell
         run: |
           $ErrorActionPreference='Stop'
           $ProgressPreference='SilentlyContinue'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted lab only' }
-          $free=[math]::Round((Get-PSDrive D).Free/1GB)
-          Write-Host "::notice::Data volume free $free GB"
-          $test=$null
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -cne 'holyonefr/All-in-App-Releases' -or $env:GITHUB_REF -ne 'refs/heads/main') {throw 'Public CI on disposable hosted machines only'}
+          $ed=$env:TEST_EDITION
+          $pin=@{
+              LDLC='4348264b4bd1329150cd8d11ffbf7771da787c836d7b231514d09c1aae8141d4'
+              NUMERIKS='7bbed93b5932a88136dca4759386bea691f3413dc435456e341b83fd089b0f77'
+              BETA='2ec70481da08fc068ff4bba1493b5b252ff96cc3096ff54cd9e7d2afbf4190d4'
+              ADDON='0721cc00648480dbdfd44faee8d13464ce35882238656bd28251979123890937'
+          }
+          if (!$pin[$ed] -or !(Get-VMHost) -or (Get-PSDrive D).Free -lt 65GB) {throw 'Missing VM prerequisites'}
+          $serial='QA'+[guid]::NewGuid().ToString('N').Substring(0,10).ToUpper()
+          $root=(New-Item "D:\$serial" -ItemType Directory).FullName
+          $iso="$root\os.iso"
+          $drive="$root\client.vhdx"
+          $name="AllInApp-$ed-1.0.4.exe"
+          $vm=$null
+          $media=$null
+          $vhd=$null
+          $session=$null
+          $network=$null
+          $phase='release validation'
+          function Phase($text) { $script:phase=$text;Write-Host "::notice title=$($ed)::$text" }
           try {
-            $test=New-VM -Name ("Check-"+[guid]::NewGuid().ToString('N')) -NoVHD -Generation 2 -MemoryStartupBytes 4GB
-            Set-VMProcessor -VM $test -Count 2
-            Set-VMKeyProtector -VM $test -NewLocalKeyProtector
-            Enable-VMTPM -VM $test
-            Start-VM -VM $test
-            Write-Host "::notice::Generation 2 guest boot started with 4 GB and TPM, no OS yet"
+            $base='https://github.com/holyonefr/All-in-App-Releases/releases'
+            $envelope=Invoke-RestMethod "$base/latest/download/update-$ed.json" -TimeoutSec 45
+            $bytes=[Convert]::FromBase64String($envelope.Payload)
+            $pub=New-Object Security.Cryptography.RSACryptoServiceProvider
+            $pub.PersistKeyInCsp=$false
+            $pub.FromXmlString([IO.File]::ReadAllText("$pwd\release-signing-public.xml").Trim())
+            if (!$pub.VerifyData($bytes,'SHA256',[Convert]::FromBase64String($envelope.Signature))) {throw 'Signature mismatch'}
+            $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
+            if ($m.Edition -cne $ed -or $m.Sha256 -ine $pin[$ed] -or $m.Url -cne "$base/download/v1.0.4/$name" -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $m.Version -ne '1.0.4.0' -or $m.ReleaseSeries -ne 2) {throw 'Unexpected signed release'}
+            Invoke-WebRequest $m.Url -UseBasicParsing -OutFile "$root\$name" -TimeoutSec 90
+            if ((Get-FileHash "$root\$name").Hash -ine $pin[$ed] -or (Get-Item "$root\$name").Length -ne $m.Size) {throw 'Bad EXE download'}
+            Phase '1.0.4 verified. Checking Microsoft Windows 11 evaluation media'
+            $uri=(Invoke-WebRequest -Method Head -Uri 'https://go.microsoft.com/fwlink/?LinkId=2382602&clcid=0x409&culture=en-us&country=us' -UseBasicParsing -TimeoutSec 45).BaseResponse.ResponseUri
+            if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'software-static.download.prss.microsoft.com' -or $uri.Segments[-1] -cne '26300.9457.260913-1737.26h2_ge_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_fr-fr.iso') {throw 'Unrecognised Microsoft evaluation image'}
+            & curl.exe -fsS --proto '=https' --retry 2 --max-time 1000 -o $iso $uri.AbsoluteUri
+            if($LASTEXITCODE -or (Get-Item $iso).Length -ne 8234248192) {throw 'Incomplete evaluation download'}
+            Phase ("Media SHA256 "+(Get-FileHash $iso).Hash)
+            $media=Mount-DiskImage -ImagePath $iso -PassThru
+            for($i=0;$i -lt 15;$i++){
+              $disc=Get-DiskImage -ImagePath $iso|Get-Volume -ErrorAction SilentlyContinue
+              if($disc.DriveLetter -match '[A-Z]'){break}
+              Start-Sleep 2
+            }
+            if(!$disc -or @($disc).Count -ne 1 -or $disc.FileSystem -ne 'UDF'){throw 'Missing evaluation DVD'}
+            if(!$disc.DriveLetter){
+              if (Get-PSDrive Z -ErrorAction SilentlyContinue) {throw 'Z in use'}
+              & mountvol.exe Z:\ $disc.Path
+              if ($LASTEXITCODE) {throw 'Could not mount evaluation image'}
+              $dvd='Z:'
+            }else{$dvd="$($disc.DriveLetter):"}
+            $sig=Get-AuthenticodeSignature "$dvd\setup.exe"
+            if($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft'){throw 'Untrusted Windows setup'}
+            $wim="$dvd\sources\install.wim"
+            if(!(Test-Path $wim)){$wim="$dvd\sources\install.esd"}
+            Phase 'Creating a new isolated generation 2 Windows client'
+            $dns=@(Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object InterfaceAlias -NotLike '*vEthernet*' | ForEach-Object ServerAddresses | Where-Object {$_ -and $_ -notmatch '^127\.'} | Select-Object -Unique)
+            if(!$dns.Count){throw 'No DNS resolver'}
+            $network=New-VMSwitch -SwitchType Internal -Name $serial
+            $nic=Get-NetAdapter -Name "vEthernet ($serial)"
+            $null=New-NetIPAddress -IPAddress 192.168.249.1 -PrefixLength 24 -InterfaceIndex $nic.ifIndex
+            $null=New-NetNat -Name $serial -InternalIPInterfaceAddressPrefix '192.168.249.0/24'
+            $vm=New-VM -Name $serial -Path $root -SwitchName $serial -NewVHDPath $drive -NewVHDSizeBytes 84GB -MemoryStartupBytes 4GB -Generation 2
+            Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ProcessorCount 2
+            Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
+            Set-VMKeyProtector -VM $vm -NewLocalKeyProtector
+            Enable-VMTPM -VM $vm
+            $vhd=Mount-VHD -Path $drive -PassThru
+            $disk=$vhd|Get-Disk
+            if(!$disk -or @($disk).Count -ne 1 -or $disk.Number -ne $vhd.DiskNumber -or $disk.IsBoot -or $disk.IsSystem -or $disk.PartitionStyle -ne 'RAW' -or $disk.Size -ne 84GB -or $vhd.Path -ine $drive){throw 'Refusing any disk except this unique new VHDX'}
+            $null=$disk|Initialize-Disk -PartitionStyle GPT
+            $esp=New-Partition -DiskNumber $disk.Number -Size 300MB -AssignDriveLetter -GptType '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+            $null=$esp|Format-Volume -FileSystem FAT32 -Confirm:$false
+            $null=New-Partition -DiskNumber $disk.Number -Size 16MB -GptType '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
+            $os=New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            $null=$os|Format-Volume -FileSystem NTFS -Confirm:$false
+            $mnt="$($os.DriveLetter):"
+            if($mnt -notmatch '^[E-Z]:$' -or $esp.DriveLetter -notmatch '^[E-Z]$' -or (Get-Partition -DriveLetter $os.DriveLetter).DiskNumber -ne $disk.Number){throw 'Missing client partition'}
+            Phase 'Applying Windows 11 Enterprise fr-FR and verifying WIM integrity'
+            $index=& powershell.exe -NoProfile -Command "(Get-WindowsImage -ImagePath '$wim' | Where-Object ImageName -Match 'Windows 11 (Enterprise|Entreprise)' | Select-Object -First 1).ImageIndex"
+            if($LASTEXITCODE -or "$index" -notmatch '^\d+$'){throw 'Windows 11 index unavailable'}
+            & dism.exe /English /Quiet /Apply-Image "/ImageFile:$wim" "/Index:$index" "/ApplyDir:$mnt\" /CheckIntegrity
+            if($LASTEXITCODE){throw "Image deployment error $LASTEXITCODE"}
+            & bcdboot.exe "$mnt\Windows" /s "$($esp.DriveLetter):" /f UEFI
+            if($LASTEXITCODE){throw 'Cannot prepare UEFI boot'}
+            $lab=(New-Item "$mnt\ClientCheck" -ItemType Directory).FullName
+            Copy-Item "$root\$name" $lab
+            Copy-Item "$env:RUNNER_TEMP\observe.ps1" $lab
+            $ticket=[guid]::NewGuid().ToString('N')
+            @{Name=$serial;Id=$ticket;Edition=$ed;Hash=$pin[$ed];Resolvers=$dns;File=$name}|ConvertTo-Json|Set-Content "$lab\test.json" -Encoding UTF8
+            $pwdBytes=New-Object byte[] 24
+            [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($pwdBytes)
+            $pass='T!h7'+[Convert]::ToBase64String($pwdBytes)
+            $login=[pscredential]::new("$serial\Tester",(ConvertTo-SecureString $pass -AsPlainText -Force))
+            $common='processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"'
+            $answer=@"
+          <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+           <settings pass="specialize">
+            <component name="Microsoft-Windows-Shell-Setup" $common><ComputerName>$serial</ComputerName><TimeZone>Romance Standard Time</TimeZone></component>
+           </settings>
+           <settings pass="oobeSystem">
+            <component name="Microsoft-Windows-International-Core" $common>
+             <InputLocale>040c:0000040c</InputLocale><SystemLocale>fr-FR</SystemLocale><UILanguage>fr-FR</UILanguage><UserLocale>fr-FR</UserLocale>
+            </component>
+            <component name="Microsoft-Windows-Shell-Setup" $common>
+             <OOBE><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><HideEULAPage>true</HideEULAPage><ProtectYourPC>1</ProtectYourPC></OOBE>
+             <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>Tester</Name><Group>Administrateurs</Group><Password><Value>$pass</Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
+             <AutoLogon><Enabled>true</Enabled><LogonCount>1</LogonCount><Username>Tester</Username><Password><Value>$pass</Value><PlainText>true</PlainText></Password></AutoLogon>
+             <FirstLogonCommands><SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>cmd.exe /c start "" powershell.exe -NoProfile -STA -ExecutionPolicy RemoteSigned -File C:\ClientCheck\observe.ps1</CommandLine><RequiresUserInput>false</RequiresUserInput></SynchronousCommand></FirstLogonCommands>
+            </component>
+           </settings>
+          </unattend>
+          "@
+            $null=New-Item "$mnt\Windows\Panther" -ItemType Directory -Force
+            [IO.File]::WriteAllText("$mnt\Windows\Panther\unattend.xml",$answer)
+            $setup=(New-Item "$mnt\Windows\Setup\Scripts" -ItemType Directory -Force).FullName
+            Set-Content "$setup\SetupComplete.cmd" 'reg add HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE /v DisablePrivacyExperience /t REG_DWORD /d 1 /f' -Encoding Ascii
+            Dismount-VHD $drive
+            $vhd=$null
+            Dismount-DiskImage -ImagePath $iso
+            $media=$null
+            [GC]::Collect()
+            Phase 'Starting clean client with Secure Boot and TPM'
+            Start-VM -VM $vm
+            $limit=[datetime]::UtcNow.AddMinutes(25)
+            $armed=$false
+            $prev=''
+            do {
+              Start-Sleep -Seconds 15
+              if((Get-VM -Id $vm.Id).State -ne 'Running'){throw 'Guest stopped'}
+              if(!$session -or $session.State -ne 'Opened'){
+                try{$session=New-PSSession -VMId $vm.Id -Credential $login -ErrorAction Stop}catch{continue}
+              }
+              $state=Invoke-Command -Session $session -ScriptBlock {
+                if(Test-Path 'C:\ClientCheck\status.json'){[IO.File]::ReadAllText('C:\ClientCheck\status.json')}
+              }
+              if(!$state){continue}
+              $r=$state|ConvertFrom-Json
+              if($r.stage -ne $prev){Phase ("Client stage "+$r.stage);$prev=$r.stage}
+              if($r.stage -eq 'ready' -and !$armed){
+                $verified=Invoke-Command -Session $session -ArgumentList $serial,$ticket,$name,$pin[$ed] -ScriptBlock {
+                  param($who,$test,$exe,$hash)
+                  $os=Get-CimInstance Win32_OperatingSystem
+                  $c=Get-CimInstance Win32_ComputerSystem
+                  $cfg=Get-Content 'C:\ClientCheck\test.json' -Raw |ConvertFrom-Json
+                  if($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $env:COMPUTERNAME -cne $who -or $c.Model -ne 'Virtual Machine' -or $cfg.Id -ne $test -or (Get-FileHash "C:\ClientCheck\$exe").Hash -ine $hash){throw 'Guest mismatch'}
+                  [IO.File]::WriteAllText('C:\ClientCheck\approved',$test)
+                  return $os.BuildNumber
+                }
+                if(!$verified){throw 'No guest confirmation'}
+                $armed=$true
+                Phase "Confirmed Windows 11 build $verified, starting the original EXE in the guest"
+                $limit=[datetime]::UtcNow.AddMinutes(70)
+              }
+              if($r.done){break}
+            }while([datetime]::UtcNow -lt $limit)
+            if(!$r -or !$r.done){throw 'Guest timeout'}
+            if($state.Length -gt 7000 -or $state -match '[<>%]|::|https?://'){throw 'Invalid evidence'}
+            Write-Host "::notice title=Result $($ed)::$state"
+            if(!$armed -or !$r.passed){throw 'Guest verification failed, see measurements'}
+          } catch {
+            Write-Host ("::error title=Phase "+$phase+"::Line "+$_.InvocationInfo.ScriptLineNumber+" / "+$_.Exception.GetType().Name)
+            throw
           } finally {
-            if ($test) {
-              Stop-VM -VM $test -TurnOff -Force -ErrorAction SilentlyContinue
-              Remove-VM -VM $test -Force
+            if($session){Remove-PSSession $session -ErrorAction SilentlyContinue}
+            if($vhd){Dismount-VHD -Path $drive -ErrorAction SilentlyContinue}
+            if($media){Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue}
+            if($vm){
+              Stop-VM -VM $vm -TurnOff -Force -ErrorAction SilentlyContinue
+              Remove-VM -VM $vm -Force -ErrorAction SilentlyContinue
+            }
+            if($network){
+              Remove-NetNat -Name $serial -Confirm:$false -ErrorAction SilentlyContinue
+              Remove-VMSwitch -Name $serial -Force -ErrorAction SilentlyContinue
             }
           }
-          $page=Invoke-WebRequest -UseBasicParsing https://www.microsoft.com/en-us/evalcenter/download-windows-11-enterprise
-          $links=[regex]::Matches([Net.WebUtility]::HtmlDecode($page.Content),'https://go\.microsoft\.com/fwlink/[^\s"<>]+') | ForEach-Object Value | Select-Object -Unique
-          foreach ($l in $links) {
-            try {
-              $head=Invoke-WebRequest $l -Method Head -UseBasicParsing -TimeoutSec 12
-              $u=$head.BaseResponse.ResponseUri
-              if ($u.Scheme -eq 'https' -and $u.Host -eq 'software-static.download.prss.microsoft.com' -and $u.AbsolutePath -match 'CLIENTENTERPRISEEVAL.*_x64FRE_fr-fr\.iso$') {
-                Write-Host ("::notice::French evaluation media " + $l + ' '+$u.Segments[-1]+' '+$head.Headers['Content-Length'])
-                return
-              }
-            } catch {}
-          }
-          throw 'No current French x64 evaluation media'
