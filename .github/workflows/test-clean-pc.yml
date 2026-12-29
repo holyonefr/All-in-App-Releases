@@ -1,0 +1,45 @@
+name: Public release compatibility on clean Windows clients
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Confirm availability of a disposable, isolated Windows client
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $ProgressPreference='SilentlyContinue'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted lab only' }
+          $free=[math]::Round((Get-PSDrive D).Free/1GB)
+          Write-Host "::notice::Data volume free $free GB"
+          $test=$null
+          try {
+            $test=New-VM -Name ("Check-"+[guid]::NewGuid().ToString('N')) -NoVHD -Generation 2 -MemoryStartupBytes 4GB
+            Set-VMProcessor -VM $test -Count 2
+            Set-VMKeyProtector -VM $test -NewLocalKeyProtector
+            Enable-VMTPM -VM $test
+            Start-VM -VM $test
+            Write-Host "::notice::Generation 2 guest boot started with 4 GB and TPM, no OS yet"
+          } finally {
+            if ($test) {
+              Stop-VM -VM $test -TurnOff -Force -ErrorAction SilentlyContinue
+              Remove-VM -VM $test -Force
+            }
+          }
+          $page=Invoke-WebRequest -UseBasicParsing https://www.microsoft.com/en-us/evalcenter/download-windows-11-enterprise
+          $links=[regex]::Matches([Net.WebUtility]::HtmlDecode($page.Content),'https://go\.microsoft\.com/fwlink/[^\s"<>]+') | ForEach-Object Value | Select-Object -Unique
+          foreach ($l in $links) {
+            try {
+              $head=Invoke-WebRequest $l -Method Head -UseBasicParsing -TimeoutSec 12
+              $u=$head.BaseResponse.ResponseUri
+              if ($u.Scheme -eq 'https' -and $u.Host -eq 'software-static.download.prss.microsoft.com' -and $u.AbsolutePath -match 'CLIENTENTERPRISEEVAL.*_x64FRE_fr-fr\.iso$') {
+                Write-Host ("::notice::French evaluation media " + $l + ' '+$u.Segments[-1]+' '+$head.Headers['Content-Length'])
+                return
+              }
+            } catch {}
+          }
+          throw 'No current French x64 evaluation media'
