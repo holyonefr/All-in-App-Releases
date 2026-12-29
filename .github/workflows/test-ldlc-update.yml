@@ -55,7 +55,9 @@ jobs:
           $driver=@'
           var trace=Environment.GetEnvironmentVariable("LAB_TRACE");
           var drive=new System.Windows.Forms.Timer {Interval=100};
-          bool clicked=false,bar=false;
+          bool clicked=false,bar=false,retried=false;
+          var blocked=Path.Combine(Path.GetDirectoryName(trace),"locked.txt");
+          var canRetry=Path.Combine(Path.GetDirectoryName(trace),"retry.txt");
           Action<string> capture=delegate(string name){
               using(var picture=new Bitmap(ui.Width,ui.Height)){
                   ui.DrawToBitmap(picture,new Rectangle(0,0,ui.Width,ui.Height));
@@ -64,7 +66,12 @@ jobs:
           };
           drive.Tick+=delegate {
               try {
-                  if(ui.failed) throw new Exception(ui.Status);
+                  if(ui.failed) {
+                      if(retried || ui.launch.Visible || !ui.update.Enabled || !ui.later.Enabled || !ui.Status.StartsWith("Ancien EXE")) throw new Exception(ui.Status);
+                      if(!File.Exists(blocked)) { capture("locked"); File.WriteAllText(blocked,ui.Status); }
+                      if(!File.Exists(canRetry)) return;
+                      retried=true;bar=false;File.AppendAllText(trace,"retry after rollback\r\n");ui.update.PerformClick();return;
+                  }
                   if(!clicked && ui.update.Visible && ui.later.Visible){
                       clicked=true; capture("offer");
                       File.AppendAllText(trace,"offer "+ui.Status+"\r\n");
@@ -78,7 +85,7 @@ jobs:
                   }
                   if(ui.Percent>=100 && ui.Elapsed<5000)throw new Exception("Premature 100 percent");
                   if(ui.launch.Visible && ui.launch.Enabled){
-                      if(File.Exists(Environment.GetEnvironmentVariable("LAB_PID")) || !bar || ui.Percent!=100 || ui.Elapsed<5000)throw new Exception("Unexpected launch or timing");
+                      if(!retried || File.Exists(Environment.GetEnvironmentVariable("LAB_PID")) || !bar || ui.Percent!=100 || ui.Elapsed<5000)throw new Exception("Unexpected launch or timing");
                       drive.Stop();capture("complete");
                       File.AppendAllText(trace,"launch "+ui.Status+" 100% at "+ui.Elapsed+"ms\r\n");
                       ui.launch.PerformClick();
@@ -118,6 +125,11 @@ jobs:
               $job|ConvertTo-Json|Set-Content (Join-Path $stage 'job.json') -Encoding UTF8
               $helper=Join-Path $stage 'updater.ps1'
               [IO.File]::WriteAllText($helper,$code,(New-Object Text.UTF8Encoding($true)))
+              $rolledBack=$false
+              if($mode -eq 'update'){
+                  # An independent reader simulates another application holding the old file open.
+                  $readerLock=[IO.File]::Open($old,'Open','Read','Read')
+              }
               $child=Start-Process powershell.exe -ArgumentList @('-NoProfile','-STA','-File',('"'+$helper+'"')) -PassThru
               [void]$child.Handle
               $deadline=[datetime]::UtcNow.AddSeconds(115)
@@ -128,6 +140,13 @@ jobs:
                       if($mode -ne 'update' -or !$prior.CloseMainWindow()){throw 'Cannot release previous application'}
                       $released=$true
                   }
+                  if(!$rolledBack -and (Test-Path (Join-Path $shots 'locked.txt'))){
+                      if(!$released -or !$prior.HasExited -or (Test-Path $dest) -or (Test-Path $env:LAB_PID) -or (Get-FileHash $old).Hash -ne $oldHash -or $shell.CreateShortcut($link).TargetPath -ine $old -or $shell.CreateShortcut($link).IconLocation.Split(',')[0] -ine $old){throw 'Rollback did not restore old file and shortcut'}
+                      $readerLock.Dispose()
+                      $rolledBack=$true
+                      Write-Host '::notice::Locked old EXE caused rollback. Old hash, shortcut, icon and removal of the new EXE verified before clicking Retry.'
+                      [IO.File]::WriteAllText((Join-Path $shots 'retry.txt'),'ready')
+                  }
               }
               $trace=Get-Content $env:LAB_TRACE -Encoding UTF8 -Raw -ErrorAction SilentlyContinue
               Write-Host "Dialog $trace"
@@ -137,7 +156,7 @@ jobs:
                   Write-Host '::notice::Later preserved the original EXE, shortcut and process.'
               }
           }
-          if(!$released -or !$prior.HasExited -or (Test-Path $old) -or (Get-FileHash $dest).Hash -ine $m.Sha256 -or [version](Get-Item $dest).VersionInfo.FileVersion -ne [version]$m.Version){throw 'Invalid replacement'}
+          if(!$rolledBack -or !$released -or !$prior.HasExited -or (Test-Path $old) -or (Get-FileHash $dest).Hash -ine $m.Sha256 -or [version](Get-Item $dest).VersionInfo.FileVersion -ne [version]$m.Version){throw 'Invalid replacement'}
           if($shell.CreateShortcut($link).TargetPath -ine $dest -or $shell.CreateShortcut($link).IconLocation.Split(',')[0] -ine $dest){throw 'Incorrect shortcut'}
           if(@(Get-ChildItem $base -Force -Filter '*.backup*').Count -or $trace -notmatch '100% at '){throw 'Unexpected backup or incomplete installation'}
           $opened=Get-Process -Id ([int](Get-Content $env:LAB_PID))
