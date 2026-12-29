@@ -39,6 +39,48 @@ jobs:
             [IO.File]::WriteAllText("$base\next.json",($r|ConvertTo-Json -Compress -Depth 6))
             Move-Item "$base\next.json" "$base\status.json" -Force
           }
+          # Only elapsed seconds, allowlisted stage names and public update identifiers
+          # leave the guest. The raw client log never goes to the CI service.
+          function Read-Timing([string]$folder,[datetime]$start) {
+            $events=New-Object 'System.Collections.Generic.List[string]'
+            foreach($line in Get-Content -LiteralPath (Join-Path $folder 'LDLC_PREPARATION.log') -Encoding UTF8 -ErrorAction SilentlyContinue){
+              if($line -notmatch '^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\]'){continue}
+              $seconds=[int](([datetime]::ParseExact($Matches[1],'yyyy-MM-dd HH:mm:ss',[cultureinfo]::InvariantCulture))-$start).TotalSeconds
+              $tag=switch -Regex ($line) {
+                'Windows Update declenche' {'requested';break}
+                'FIN DU SCRIPT' {'final-checks';break}
+                'Busy=(True|False);\s*Remaining=(-?\d+);\s*RebootRequired=(True|False)' { 'scan-'+$Matches[1]+'-'+$Matches[2]+'-'+$Matches[3];break }
+                'mise a jour obligatoire detectee' {'required';break}
+                'Telechargement des mises a jour logicielles obligatoires' {'download';break}
+                'obligatoires telechargees\s*:\s*(\d+)' {'downloaded-'+$Matches[1];break}
+                'Installation des mises a jour logicielles obligatoires\.\.\.' {'install';break}
+                'obligatoires installee\s*:' {'installed';break}
+                'redemarrage sera necessaire.*obligatoires' {'reboot-install';break}
+                'Windows Update.*redemarrage' {'reboot-wu';break}
+                'redemarrage' {'reboot-other';break}
+                '\[FINAL-CHECK\]' {'associations';break}
+                'aucune mise a jour logicielle obligatoire restante' {'no-pending';break}
+                default {''}
+              }
+              if($tag -and $events.Count -lt 55){
+                if($line -match '\bKB[0-9]{6,9}\b'){$tag+='-'+$Matches[0]}
+                $events.Add("$seconds/$tag")
+              }
+            }
+            $r.logTimes=$events.ToArray()
+            $system=New-Object 'System.Collections.Generic.List[string]'
+            $query=@{LogName='System';ProviderName='Microsoft-Windows-WindowsUpdateClient';Id=19,20,21,31,43,44;StartTime=$start}
+            foreach($ev in @(Get-WinEvent -FilterHashtable $query -ErrorAction SilentlyContinue -MaxEvents 40 | Sort-Object TimeCreated)){
+              $what='update'
+              $title=[string]($ev.Properties.Value -join ' ')
+              if($title -match 'Defender'){$what='defender'}
+              elseif($title -match '\.NET'){$what='net'}
+              elseif($title -match 'Windows 11'){$what='os'}
+              if($title -match '\bKB[0-9]{6,9}\b'){$what+='-'+$Matches[0]}
+              $system.Add(([string][int]($ev.TimeCreated-$start).TotalSeconds)+'/'+$ev.Id+'/'+$what)
+            }
+            $r.windowsEvents=$system.ToArray()
+          }
           function Programs {
             $known=[ordered]@{Chrome='^Google Chrome$';SevenZip='^7-Zip ';VLC='^VLC media player';Office='^LibreOffice [\d.]';Reader='^Adobe Acrobat (Reader|DC|\()|^Adobe Reader';TeamViewer='^TeamViewer';TrackMan='^TrackMan Performance Studio'}
             $info=@{}
@@ -179,6 +221,9 @@ jobs:
             while(!(Test-Path "$base\approved")){if([datetime]::UtcNow -gt $until){throw 'No matching host confirmation'};Start-Sleep 2}
             if([IO.File]::ReadAllText("$base\approved") -cne $config.Id -or (Get-FileHash $exe).Hash -ine $config.Hash){throw 'Invalid confirmation'}
             Save 'launch'
+            $launchAt=Get-Date
+            $r.samples=@()
+            $lastKind=''
             $clock=[Diagnostics.Stopwatch]::StartNew()
             $top=[AssocTest]::Owner([AssocTest]::GetForegroundWindow())
             if($top){
@@ -206,14 +251,30 @@ jobs:
               }
               if($proc.HasExited){$r.exitCode=$proc.ExitCode;break}
               $text=Get-Content "$runtime\LDLC_PROGRESS.txt" -ErrorAction SilentlyContinue | Select-Object -Last 1
+              if ($text -match '^(\d{1,3})\|') {
+                $p=[int]$Matches[1]
+                $kind=if($p -ne 98){"p$p"}
+                  elseif($text -match 'Installation.*obligatoires'){'install'}
+                  elseif($text -match 'chargement.*obligatoires'){'download'}
+                  elseif($text -match 'operation Windows'){'busy'}
+                  elseif($text -match 'restante'){'verify'}
+                  elseif($text -match 'incidents Windows'){'diagnostics'}
+                  elseif($text -match 'Intel Arc'){'arc'}
+                  else{'other98'}
+                if($kind -ne $lastKind -and $r.samples.Count -lt 70){
+                  $r.samples+=("$([int]$clock.Elapsed.TotalSeconds)/$kind")
+                  $lastKind=$kind
+                }
+              }
               if($text -match '^(\d{1,3})\|'){
                 $value=[int]$Matches[1]
                 if ($value -ne $previous){Save ('preparation-'+$value);$previous=$value}
               }
-              Start-Sleep -Seconds 6
+              Start-Sleep -Seconds 2
             }
             $r.seconds=[int]$clock.Elapsed.TotalSeconds
             $r.finished=[bool]($receipt.IsFinal -and $receipt.PayloadSaved -and $receipt.RunId -eq $config.Id)
+            try {Read-Timing $runtime $launchAt} catch {$r.timingError=$_.InvocationInfo.ScriptLineNumber}
             Save 'inspection'
             Inspect
             $r.reportFound=$false
