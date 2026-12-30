@@ -49,6 +49,97 @@ jobs:
             $actual=@(Get-ChildItem candidate-assets -File|ForEach-Object Name)
             if($actual.Count -ne 8 -or @(Compare-Object $actual $expected).Count){throw 'Exactly four EXEs and four manifests required'}
           }finally{$rsa.Dispose()}
+      - name: Test each exact executable in preview mode without installation
+        shell: powershell
+        env:
+          LDLC_TELEMETRY_DISABLED: '1'
+        run: |
+          $ErrorActionPreference='Stop'
+          New-Item -ItemType Directory -Force previews | Out-Null
+          @'
+          param($file,$folder)
+          $ErrorActionPreference='Stop'
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          Add-Type -ReferencedAssemblies System.Drawing,System.Windows.Forms,System.Core -TypeDefinition @"
+          using System;
+          using System.IO;
+          using System.Reflection;
+          using System.Drawing;
+          using System.Windows.Forms;
+          public class PreviewCheck {
+            static bool seen;
+            static Exception error;
+            static Control Find(Control parent, string label) {
+              foreach(Control c in parent.Controls) {
+                if(c.Text==label) return c;
+                var match=Find(c,label);
+                if(match!=null) return match;
+              }
+              return null;
+            }
+            public static void Check(string file, string dest) {
+              var assembly=Assembly.LoadFile(file);
+              int busy=0;
+              var clock=System.Diagnostics.Stopwatch.StartNew();
+              using(var timer=new System.Threading.Timer(delegate(object state){
+                if(clock.Elapsed.TotalSeconds>55) Environment.Exit(11);
+                if(seen || error!=null || System.Threading.Interlocked.Exchange(ref busy,1)!=0) return;
+                try {
+                  if(Application.OpenForms.Count==0) {System.Threading.Interlocked.Exchange(ref busy,0);return;}
+                  var f=Application.OpenForms[Application.OpenForms.Count-1];
+                  f.BeginInvoke((Action)delegate {
+                    try {
+                      if(!f.Visible || f.IsDisposed || seen) return;
+                      if(f.Controls["ContinueButton"]!=null){
+                        foreach(string key in new[]{"Store_morestel","ContinueButton"}){
+                          Control c=f.Controls[key]; c.GetType().GetMethod("PerformClick").Invoke(c,null);
+                        }
+                        return;
+                      }
+                      if(f.Text.IndexOf("Preview",StringComparison.OrdinalIgnoreCase)<0) return;
+                      var q=Find(f,"Quitter");
+                      if(q==null || !q.Visible) return;
+                      var rect=new Rectangle(f.PointToClient(q.PointToScreen(Point.Empty)),q.Size);
+                      var area=Screen.FromControl(f).WorkingArea;
+                      if(!f.ClientRectangle.Contains(rect) || rect.Width<35 || rect.Height<12 || f.Width>Math.Max(481,Math.Round(area.Width*0.4))+1)
+                        throw new Exception("Invalid geometry "+f.Size+" "+rect);
+                      f.Refresh();
+                      using(var b=new Bitmap(f.Width,f.Height)) {
+                        f.DrawToBitmap(b,f.ClientRectangle);
+                        int ink=0;
+                        for(int x=rect.Left;x<rect.Right;x++) for(int y=rect.Top;y<rect.Bottom;y++){
+                          Color c=b.GetPixel(x,y); if(c.R>200 && c.G>200 && c.B>200) ink++;
+                        }
+                        if(ink<10) throw new Exception("No visible quit text");
+                        b.Save(dest,System.Drawing.Imaging.ImageFormat.Png);
+                      }
+                      Console.WriteLine("Preview verified "+Path.GetFileName(file)+" "+f.Size+" Quitter "+rect);
+                      seen=true;
+                      f.Close();
+                    } catch(Exception ex){ error=ex; f.Close(); }
+                    finally{System.Threading.Interlocked.Exchange(ref busy,0);}
+                  });
+                }catch(InvalidOperationException){System.Threading.Interlocked.Exchange(ref busy,0);}
+              },null,100,100)) {
+                object result=assembly.EntryPoint.Invoke(null,new object[]{new string[]{"-Preview"}});
+                if(error!=null) throw error;
+                if(!seen || (result!=null && Convert.ToInt32(result)!=0)) throw new Exception("Preview could not be validated");
+              }
+            }
+          }
+          "@
+          [PreviewCheck]::Check($file,(Join-Path $folder ([IO.Path]::GetFileNameWithoutExtension($file)+'.png')))
+          '@ | Set-Content -Encoding UTF8 "$env:RUNNER_TEMP/preview.ps1"
+          foreach ($file in Get-ChildItem candidate-assets/*.exe) {
+            & powershell -STA -NoProfile -File "$env:RUNNER_TEMP/preview.ps1" $file.FullName "$pwd/previews"
+            if($LASTEXITCODE){throw "Preview failed for $file ($LASTEXITCODE)"}
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: compact-preview
+          path: previews/*.png
+          retention-days: 7
       - name: Upload only to the existing draft
         shell: powershell
         env:
