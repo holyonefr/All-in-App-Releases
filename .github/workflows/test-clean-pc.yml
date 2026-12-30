@@ -4,8 +4,8 @@ on:
     inputs:
       edition:
         type: choice
-        description: Test public executables from v1.0.5 in a fresh Windows 11 evaluation VM
-        options: [LDLC, NUMERIKS, BETA, ADDON, all]
+        description: Test public executables from v1.0.6 in a fresh Windows 11 evaluation VM
+        options: [LDLC]
 permissions:
   contents: read
 jobs:
@@ -39,7 +39,7 @@ jobs:
             [IO.File]::WriteAllText("$base\next.json",($r|ConvertTo-Json -Compress -Depth 6))
             Move-Item "$base\next.json" "$base\status.json" -Force
           }
-          # Only elapsed seconds, allowlisted stage names and public update identifiers
+          # Only the test window, elapsed seconds, allowlisted stage names and update identifiers
           # leave the guest. The raw client log never goes to the CI service.
           function Read-Timing([string]$folder,[datetime]$start) {
             $events=New-Object 'System.Collections.Generic.List[string]'
@@ -90,6 +90,33 @@ jobs:
               if($match){$info[$label]=([string]$match.DisplayVersion -replace '[^0-9.]','')}
             }
             return $info
+          }
+          function Snapshot([string]$name) {
+            try {
+              if($proc.HasExited){return $false}
+              $windows=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,(New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$proc.Id)))
+              foreach($window in $windows){
+                $w=$window.Current
+                if($w.Name -ne 'LDLC Preparation PC' -or $w.IsOffscreen){continue}
+                $h=[IntPtr]$w.NativeWindowHandle
+                if([AssocTest]::Owner($h) -ne $proc.Id){continue}
+                $rect=$w.BoundingRectangle
+                if($rect.Width -lt 250 -or $rect.Width -gt 1400 -or $rect.Height -lt 110 -or $rect.Height -gt 720){continue}
+                $b=New-Object Drawing.Bitmap ([int]$rect.Width),([int]$rect.Height)
+                try{
+                  $g=[Drawing.Graphics]::FromImage($b)
+                  try{
+                    $dc=$g.GetHdc()
+                    try{$painted=[AssocTest]::PrintWindow($h,$dc,2)}finally{$g.ReleaseHdc($dc)}
+                  }finally{$g.Dispose()}
+                  if(!$painted){continue}
+                  $b.Save("$base\$name.png",[Drawing.Imaging.ImageFormat]::Png)
+                  $r.canvas="$($b.Width)x$($b.Height)"
+                  return $true
+                }finally{$b.Dispose()}
+              }
+            }catch{$r.captureError=$_.InvocationInfo.ScriptLineNumber}
+            return $false
           }
           function Click-Control([string]$id,[string]$label,[int]$timeout){
             $until=[datetime]::UtcNow.AddSeconds($timeout)
@@ -160,7 +187,7 @@ jobs:
             $r.defaultIssues=@('http','https','.htm','.html'|Where-Object {$r.defaults[$_] -ne 'Chrome'})
             if($config.Edition -ne 'ADDON' -and $r.defaults['.pdf'] -ne 'Adobe'){$r.defaultIssues+='.pdf'}
             $r.progress=-1
-            $progress=Get-Content "$runtime\LDLC_PROGRESS.txt" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            $progress=Get-Content "$runtime\LDLC_PROGRESS.txt" -Raw -ErrorAction SilentlyContinue
             if($progress -match '^(\d{1,3})\|'){$r.progress=[int]$Matches[1]}
             $r.defenderAlerts=$null
             try{$r.defenderAlerts=@(Get-MpThreatDetection -ErrorAction Stop).Count}catch{}
@@ -171,7 +198,7 @@ jobs:
             $expected=if($config.Edition -eq 'ADDON'){@('Chrome','SevenZip','TeamViewer')}else{@('Chrome','SevenZip','VLC','Office','Reader')}
             $runtime=if($config.Edition -eq 'ADDON'){"$env:TEMP\LDLCPreparationPC"}else{"$env:ProgramData\LDLCPreparationPC"}
             $exe=Join-Path $base $config.File
-            $expectedVersion=if($config.Edition -eq 'ADDON'){'1.0.5.0'}else{'1.0.4.0'}
+            $expectedVersion='1.0.6.0'
             if((Get-FileHash $exe).Hash -ine $config.Hash -or [version](Get-Item $exe).VersionInfo.FileVersion -ne [version]$expectedVersion){throw 'Release mismatch'}
             Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
             Add-Type -AssemblyName System.Drawing,System.Windows.Forms,WindowsBase
@@ -179,6 +206,7 @@ jobs:
           using System;
           using System.Runtime.InteropServices;
           public static class AssocTest{
+            [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr w,IntPtr hdc,uint flags);
             [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
             [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(System.Drawing.Point point);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr w);
@@ -221,6 +249,8 @@ jobs:
             $until=[datetime]::UtcNow.AddMinutes(10)
             while(!(Test-Path "$base\approved")){if([datetime]::UtcNow -gt $until){throw 'No matching host confirmation'};Start-Sleep 2}
             if([IO.File]::ReadAllText("$base\approved") -cne $config.Id -or (Get-FileHash $exe).Hash -ine $config.Hash){throw 'Invalid confirmation'}
+            $bounds=[Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $r.screen="$($bounds.Width)x$($bounds.Height)"
             Save 'launch'
             $launchAt=Get-Date
             $r.samples=@()
@@ -251,9 +281,11 @@ jobs:
                 if(!$worker -or $worker.StartTime.ToUniversalTime().Ticks -ne $receipt.WorkerStartTicks){break}
               }
               if($proc.HasExited){$r.exitCode=$proc.ExitCode;break}
-              $text=Get-Content "$runtime\LDLC_PROGRESS.txt" -ErrorAction SilentlyContinue | Select-Object -Last 1
+              $text=Get-Content "$runtime\LDLC_PROGRESS.txt" -Raw -ErrorAction SilentlyContinue
               if ($text -match '^(\d{1,3})\|') {
                 $p=[int]$Matches[1]
+                if($p -eq 98 -and !$r.shot98){$r.shot98=Snapshot 'at98'}
+                if($p -eq 100 -and !$r.shot100){$r.shot100=Snapshot 'at100'}
                 $kind=if($p -ne 98){"p$p"}
                   elseif($text -match 'Installation.*obligatoires'){'install'}
                   elseif($text -match 'chargement.*obligatoires'){'download'}
@@ -277,6 +309,14 @@ jobs:
             $r.finished=[bool]($receipt.IsFinal -and $receipt.PayloadSaved -and $receipt.RunId -eq $config.Id)
             try {Read-Timing $runtime $launchAt} catch {$r.timingError=$_.InvocationInfo.ScriptLineNumber}
             Save 'inspection'
+            if($r.finished){
+              $r.workerStopped=[bool](!$worker -or $worker.StartTime.ToUniversalTime().Ticks -ne $receipt.WorkerStartTicks)
+              $r.receiptConfirmed=[bool]$receipt.CompletionConfirmed
+            }
+            Start-Sleep 3
+            $r.shotFinal=Snapshot 'final'
+            Start-Sleep 5
+            $r.shotStable=Snapshot 'stable'
             Inspect
             $r.reportFound=$false
             foreach($file in Get-ChildItem "$runtime\telemetry-outbox" -Filter '*.json' -ErrorAction SilentlyContinue){
@@ -318,20 +358,15 @@ jobs:
         run: |
           $ErrorActionPreference='Stop'
           $ProgressPreference='SilentlyContinue'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -cne 'holyonefr/All-in-App-Releases' -or $env:GITHUB_REF -ne 'refs/heads/main') {throw 'Public CI on disposable hosted machines only'}
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -cne 'holyonefr/All-in-App-Releases' -or $env:GITHUB_REF -ne 'refs/heads/test-ldlc-106-finish') {throw 'Public CI on disposable hosted machines only'}
           $ed=$env:TEST_EDITION
-          $pin=@{
-              LDLC='4348264b4bd1329150cd8d11ffbf7771da787c836d7b231514d09c1aae8141d4'
-              NUMERIKS='7bbed93b5932a88136dca4759386bea691f3413dc435456e341b83fd089b0f77'
-              BETA='2ec70481da08fc068ff4bba1493b5b252ff96cc3096ff54cd9e7d2afbf4190d4'
-              ADDON='e8d77b4a7985f372bf7b707e0c7dd455ad00a3e47978bf9bd0c6fa6ac157e0f0'
-          }
+          $pin=@{LDLC='c218b98d3e2adcbc8b47a7c224f94f1937cabefae2265ae1a723d8ba38a2d6f8'}
           if (!$pin[$ed] -or !(Get-VMHost) -or (Get-PSDrive D).Free -lt 65GB) {throw 'Missing VM prerequisites'}
           $serial='QA'+[guid]::NewGuid().ToString('N').Substring(0,10).ToUpper()
           $root=(New-Item "D:\$serial" -ItemType Directory).FullName
           $iso="$root\os.iso"
           $drive="$root\client.vhdx"
-          $version=if($ed -eq 'ADDON'){'1.0.5'}else{'1.0.4'}
+          $version='1.0.6'
           $name="AllInApp-$ed-$version.exe"
           $vm=$null
           $media=$null
@@ -349,7 +384,7 @@ jobs:
             $pub.FromXmlString([IO.File]::ReadAllText("$pwd\release-signing-public.xml").Trim())
             if (!$pub.VerifyData($bytes,'SHA256',[Convert]::FromBase64String($envelope.Signature))) {throw 'Signature mismatch'}
             $m=[Text.Encoding]::UTF8.GetString($bytes)|ConvertFrom-Json
-            if ($m.Edition -cne $ed -or $m.Sha256 -ine $pin[$ed] -or $m.Url -cne "$base/download/v1.0.5/$name" -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $m.Version -ne "$version.0" -or $m.ReleaseSeries -ne 2) {throw 'Unexpected signed release'}
+            if ($m.Edition -cne $ed -or $m.Sha256 -ine $pin[$ed] -or $m.Url -cne "$base/download/v1.0.6/$name" -or [datetime]$m.ExpiresUtc -le [datetime]::UtcNow -or $m.Version -ne "$version.0" -or $m.ReleaseSeries -ne 2) {throw 'Unexpected signed release'}
             Invoke-WebRequest $m.Url -UseBasicParsing -OutFile "$root\$name" -TimeoutSec 90
             if ((Get-FileHash "$root\$name").Hash -ine $pin[$ed] -or (Get-Item "$root\$name").Length -ne $m.Size) {throw 'Bad EXE download'}
             Phase 'Release verified. Checking Microsoft Windows 11 evaluation media'
@@ -384,6 +419,7 @@ jobs:
             $null=New-NetNat -Name $serial -InternalIPInterfaceAddressPrefix '192.168.249.0/24'
             $vm=New-VM -Name $serial -Path $root -SwitchName $serial -NewVHDPath $drive -NewVHDSizeBytes 84GB -MemoryStartupBytes 4GB -Generation 2
             Set-VM -VM $vm -AutomaticCheckpointsEnabled $false -ProcessorCount 2
+            try{Set-VMVideo -VMName $serial -HorizontalResolution 1920 -VerticalResolution 1080 -ResolutionType Single -ErrorAction Stop}catch{Phase 'Using default guest resolution'}
             Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftWindows
             Set-VMKeyProtector -VM $vm -NewLocalKeyProtector
             Enable-VMTPM -VM $vm
@@ -484,6 +520,14 @@ jobs:
             Write-Host ("::error title=Phase "+$phase+"::Line "+$_.InvocationInfo.ScriptLineNumber+" / "+$_.Exception.GetType().Name)
             throw
           } finally {
+            if($session -and $armed){
+              foreach($photo in 'at98','at100','final','stable'){
+                try{
+                  $path=Join-Path $env:RUNNER_TEMP "$photo.png"
+                  Copy-Item -FromSession $session -Path "C:\ClientCheck\$photo.png" -Destination $path -ErrorAction Stop
+                }catch{Write-Host "No image at $photo"}
+              }
+            }
             if($session){Remove-PSSession $session -ErrorAction SilentlyContinue}
             if($vhd){Dismount-VHD -Path $drive -ErrorAction SilentlyContinue}
             if($media){Dismount-DiskImage -ImagePath $iso -ErrorAction SilentlyContinue}
@@ -496,3 +540,16 @@ jobs:
               Remove-VMSwitch -Name $serial -Force -ErrorAction SilentlyContinue
             }
           }
+
+      - name: Save only the LDLC application window from the disposable guest
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: LDLC-106-preparation
+          path: |
+            ${{ runner.temp }}/at98.png
+            ${{ runner.temp }}/at100.png
+            ${{ runner.temp }}/final.png
+            ${{ runner.temp }}/stable.png
+          retention-days: 7
+          if-no-files-found: warn
